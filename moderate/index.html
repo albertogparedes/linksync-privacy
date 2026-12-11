@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://ubbhwgajotpwgbfmnusq.supabase.co">
+<title>LinkSync moderation</title>
+<!--
+  One-tap moderation confirm page (LinkSync app repo: LINK_LOG_REVAMP_PLAN.md,
+  Part C; supabase/functions/moderate). A link in a report email opens this
+  page with a signed token after "#", which browsers never send to a server.
+  Opening the page only shows what the link would do; nothing happens until
+  the button is pressed, so email link scanners can't act on a report.
+  All report text is shown with textContent, never as HTML.
+-->
+<style>
+  :root { color-scheme: light dark; --bg: #fff; --text: #111; --muted: #666; --line: #ddd; --danger: #c62828; --accent: #111; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #000; --text: #f2f2f2; --muted: #9a9a9a; --line: #333; --danger: #ef5350; --accent: #f2f2f2; }
+  }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 520px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .box { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; margin: 16px 0; }
+  .label { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  .label:first-child { margin-top: 0; }
+  .quote { white-space: pre-wrap; overflow-wrap: anywhere; }
+  button { width: 100%; padding: 14px; border: 0; border-radius: 14px; font: inherit; font-weight: 600; cursor: pointer;
+           background: var(--accent); color: var(--bg); }
+  button.danger { background: var(--danger); color: #fff; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .result { font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>LinkSync moderation</h1>
+  <p id="status" class="muted">Loading the report…</p>
+  <section id="report" hidden></section>
+  <section id="action" hidden>
+    <div class="box">
+      <div class="label">This button will</div>
+      <div id="action-detail"></div>
+    </div>
+    <button id="confirm" type="button"></button>
+  </section>
+  <p id="result" class="result" hidden></p>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  var FUNCTION_URL = 'https://ubbhwgajotpwgbfmnusq.supabase.co/functions/v1/moderate';
+
+  var ERRORS = {
+    invalid: "This link isn't valid. Open it again from the report email.",
+    expired: 'This link has expired (links last 7 days). Use the SQL steps in MODERATION.md.',
+    not_found: 'This report no longer exists. Reports are deleted after 12 months.',
+    already_handled: 'This report was already handled, so nothing was changed.',
+    invalid_action: "That action doesn't fit this report. Nothing was changed.",
+    ban_failed: "Couldn't ban the account, so nothing was changed. Try again, or ban them in Supabase → Authentication → Users.",
+    not_configured: "Moderation isn't set up on the server yet (MODERATION_SECRET / MODERATION_PAGE_URL).",
+    server: 'Something went wrong. Try again in a minute; if it keeps failing, use MODERATION.md.'
+  };
+
+  var statusEl = document.getElementById('status');
+  var reportEl = document.getElementById('report');
+  var actionEl = document.getElementById('action');
+  var confirmEl = document.getElementById('confirm');
+  var resultEl = document.getElementById('result');
+
+  // Read the token, then take it out of the address bar and history.
+  var token = new URLSearchParams(location.hash.slice(1)).get('t');
+  history.replaceState(null, '', location.pathname);
+
+  function say(text) {
+    statusEl.textContent = text;
+    statusEl.hidden = false;
+  }
+
+  function call(body) {
+    return fetch(FUNCTION_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (response) {
+      return response.json().catch(function () { return { error: 'server' }; });
+    }, function () {
+      return { error: 'server' };
+    });
+  }
+
+  function row(parent, label, text) {
+    var labelEl = document.createElement('div');
+    labelEl.className = 'label';
+    labelEl.textContent = label;
+    var textEl = document.createElement('div');
+    textEl.className = 'quote';
+    textEl.textContent = text;
+    parent.appendChild(labelEl);
+    parent.appendChild(textEl);
+  }
+
+  function showReport(preview) {
+    reportEl.textContent = '';
+    var box = document.createElement('div');
+    box.className = 'box';
+    row(box, 'Report', preview.reason + ' — about @' + preview.username);
+    if (preview.reportedBy) row(box, 'Reported by', '@' + preview.reportedBy);
+    preview.reported.forEach(function (part) { row(box, part.label + ' (as it was when reported)', part.text); });
+    if (preview.details) row(box, "Reporter's note", preview.details);
+    row(box, 'Filed', new Date(preview.filedAt).toLocaleString());
+    reportEl.appendChild(box);
+    reportEl.hidden = false;
+  }
+
+  function showAction(preview) {
+    document.getElementById('action-detail').textContent = preview.actionDetail;
+    confirmEl.textContent = preview.actionLabel;
+    confirmEl.className = preview.action === 'dismiss' ? '' : 'danger';
+    actionEl.hidden = false;
+  }
+
+  if (!token) {
+    say(ERRORS.invalid);
+    return;
+  }
+
+  call({ token: token }).then(function (answer) {
+    if (!answer.preview) {
+      say(ERRORS[answer.error] || ERRORS.server);
+      return;
+    }
+    statusEl.hidden = true;
+    showReport(answer.preview);
+    if (answer.preview.status !== 'open') {
+      say('This report was already handled (' + answer.preview.status + ').');
+      return;
+    }
+    showAction(answer.preview);
+  });
+
+  confirmEl.addEventListener('click', function () {
+    confirmEl.disabled = true;
+    call({ token: token, confirm: true }).then(function (answer) {
+      actionEl.hidden = true;
+      resultEl.hidden = false;
+      if (!answer.done) {
+        resultEl.textContent = ERRORS[answer.error] || ERRORS.server;
+        return;
+      }
+      resultEl.textContent = answer.message + (answer.warning ? ' ' + answer.warning : '');
+    });
+  });
+})();
+</script>
+</body>
+</html>
